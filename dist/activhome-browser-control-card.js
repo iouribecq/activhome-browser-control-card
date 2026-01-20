@@ -1,5 +1,5 @@
  /**
- * Activhome Browser Control Card (FR) — V20260110-22
+ * Activhome Browser Control Card (FR) — V20260120-02
  * --------------------------------------------------
  * Objectif: fiabilité + UI utilisateur (pas de jargon) + éditeur HA natif (ha-form)
  *
@@ -9,7 +9,7 @@
  *  - fichier:        activhome-browser-control-card.js
  *
  * Ressource recommandée:
- * /local/activhome-browser-control-card/activhome-browser-control-card.js?v=20260110-22
+ * /local/activhome-browser-control-card/activhome-browser-control-card.js?v=20260120-02
  */
 
 (() => {
@@ -18,7 +18,7 @@
   const CARD_NAME = "Contrôle navigateur (Activhome)";
 
   // Log de chargement pour éviter les doutes de cache
-  console.info(`[Activhome] Browser Control Card chargée: V20260110-22`);
+  console.info(`[Activhome] Browser Control Card chargée: V20260120-02`);
 
   // Garde-fou: si déjà chargé (cache / double ressource), on ne casse rien
   if (customElements.get(CARD_TYPE)) {
@@ -161,6 +161,24 @@
     cssZoomSupported = true;
   }
 
+  // iOS / iPadOS (y compris iPadOS qui se déclare parfois comme Mac)
+  function isIOSLike() {
+    try {
+      const ua = navigator.userAgent || "";
+      const platform = navigator.platform || "";
+      const maxTouch = navigator.maxTouchPoints || 0;
+      return /iPad|iPhone|iPod/i.test(ua) || (platform === "MacIntel" && maxTouch > 1);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // Sur iPad/iPhone, les gestes système (centre de contrôle / notifications) peuvent capturer
+  // le tout premier bord de l'écran. On décale la zone d'appui long pour rester fiable.
+  const AH_IOS_LIKE = isIOSLike();
+  const AH_TOP_EDGE_GUARD = AH_IOS_LIKE ? 28 : 0;     // px
+  const AH_BOTTOM_EDGE_GUARD = AH_IOS_LIKE ? 20 : 0;  // px
+
   /* ---------------- Helpers DOM HA (navbar/sidebar) ---------------- */
   function getHaRoots() {
     const ha = document.querySelector("body > home-assistant");
@@ -276,6 +294,227 @@
   }
 
 
+  /* ---------------- Réapplication robuste (SPA + iOS + distant) ---------------- */
+
+  const AH_BCC_CONVERGE = (window.__ah_bcc_converge = window.__ah_bcc_converge || {
+    running: false,
+    timer: null,
+    stableHits: 0,
+    lastTargetN: null,
+    lastTargetS: null,
+  });
+
+  function _getToolbarEl() {
+    try {
+      const { ha_panel_lovelace } = getHaRoots();
+      if (!ha_panel_lovelace) return null;
+      const huiRoot = tryGetHuiRoot(ha_panel_lovelace);
+      if (!huiRoot) return null;
+      let appToolbar = huiRoot.querySelector('app-toolbar');
+      if (!appToolbar) appToolbar = huiRoot.querySelector('div.toolbar');
+      return appToolbar || null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function _getSidebarEls() {
+    try {
+      const { ha_panel_lovelace, ha_main } = getHaRoots();
+      const menuBtn = ha_panel_lovelace?.shadowRoot
+        ?.querySelector('hui-root')
+        ?.shadowRoot?.querySelector('ha-menu-button') || null;
+
+      const aside = ha_main?.shadowRoot
+        ?.querySelector('ha-drawer')
+        ?.shadowRoot?.querySelector('aside') || null;
+
+      return { menuBtn, aside };
+    } catch (e) {
+      return { menuBtn: null, aside: null };
+    }
+  }
+
+  function _isHiddenByStyle(el) {
+    if (!el) return null;
+    try {
+      const cs = getComputedStyle(el);
+      return cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0';
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function _domMatchesTarget({ navbarHidden, sidebarHidden }) {
+    // On considère "match" uniquement si les éléments existent et que leur état visuel correspond.
+    let navOk = true;
+    let sideOk = true;
+
+    const tb = _getToolbarEl();
+    if (tb) {
+      const hidden = _isHiddenByStyle(tb);
+      navOk = (hidden === null) ? false : (navbarHidden ? hidden : !hidden);
+    } else {
+      // Toolbar pas encore montée -> pas match
+      navOk = false;
+    }
+
+    const { menuBtn, aside } = _getSidebarEls();
+    // menu button
+    if (menuBtn) {
+      const hidden = _isHiddenByStyle(menuBtn);
+      sideOk = (hidden === null) ? false : (sidebarHidden ? hidden : !hidden);
+    } else {
+      sideOk = false;
+    }
+
+    // aside du drawer : si présent, il doit aussi correspondre
+    if (aside) {
+      const hidden = _isHiddenByStyle(aside);
+      const ok = (hidden === null) ? false : (sidebarHidden ? hidden : !hidden);
+      sideOk = sideOk && ok;
+    }
+
+    return navOk && sideOk;
+  }
+
+  function reapplyKioskNow() {
+    // CSS global (le plus fiable)
+    setGlobalHideNavbar(AH_BCC_GLOBAL.navbar_hidden);
+    setGlobalHideSidebar(AH_BCC_GLOBAL.sidebar_hidden);
+
+    // Best-effort DOM
+    hideNavbar(AH_BCC_GLOBAL.navbar_hidden);
+    hideSidebar(AH_BCC_GLOBAL.sidebar_hidden);
+  }
+
+  function stopConvergeLoop() {
+    AH_BCC_CONVERGE.running = false;
+    AH_BCC_CONVERGE.stableHits = 0;
+    if (AH_BCC_CONVERGE.timer) {
+      clearTimeout(AH_BCC_CONVERGE.timer);
+      AH_BCC_CONVERGE.timer = null;
+    }
+  }
+
+  function convergeKioskToTarget({ navbarHidden, sidebarHidden, maxMs = 4500, intervalMs = 120, stableNeeded = 2 } = {}) {
+    const targetN = !!navbarHidden;
+    const targetS = !!sidebarHidden;
+
+    AH_BCC_CONVERGE.lastTargetN = targetN;
+    AH_BCC_CONVERGE.lastTargetS = targetS;
+
+    const startedAt = Date.now();
+
+    const tick = () => {
+      if (!AH_BCC_CONVERGE.running) return;
+
+      // Applique à chaque tick (HA peut recréer des nodes)
+      reapplyKioskNow();
+
+      const match = _domMatchesTarget({ navbarHidden: targetN, sidebarHidden: targetS });
+      if (match) AH_BCC_CONVERGE.stableHits += 1;
+      else AH_BCC_CONVERGE.stableHits = 0;
+
+      // Stabilisé (2 ticks consécutifs par défaut) => stop
+      if (AH_BCC_CONVERGE.stableHits >= stableNeeded) {
+        stopConvergeLoop();
+        return;
+      }
+
+      // Timeout => stop (on évite toute boucle infinie)
+      if ((Date.now() - startedAt) >= maxMs) {
+        stopConvergeLoop();
+        return;
+      }
+
+      AH_BCC_CONVERGE.timer = setTimeout(tick, intervalMs);
+    };
+
+    // Redémarrage propre (pas de boucle concurrente)
+    stopConvergeLoop();
+    AH_BCC_CONVERGE.running = true;
+    AH_BCC_CONVERGE.timer = setTimeout(tick, 0);
+  }
+
+  function requestConverge() {
+    // Converge uniquement si on a un objectif (kiosk partiel ou total)
+    convergeKioskToTarget({
+      navbarHidden: AH_BCC_GLOBAL.navbar_hidden,
+      sidebarHidden: AH_BCC_GLOBAL.sidebar_hidden,
+    });
+  }
+
+  const AH_BCC_OBSERVER = (window.__ah_bcc_observer = window.__ah_bcc_observer || {
+    installed: false,
+    mo: null,
+    observed: new Set(),
+  });
+
+  function _observeNode(node) {
+    try {
+      if (!node || AH_BCC_OBSERVER.observed.has(node)) return;
+      AH_BCC_OBSERVER.mo.observe(node, { childList: true, subtree: true });
+      AH_BCC_OBSERVER.observed.add(node);
+    } catch (e) {}
+  }
+
+  function _attachObserversToHaRoots() {
+    try {
+      const { ha, ha_main, ha_panel_lovelace } = getHaRoots();
+      _observeNode(document.body);
+      if (ha) _observeNode(ha);
+      if (ha?.shadowRoot) _observeNode(ha.shadowRoot);
+      if (ha_main) _observeNode(ha_main);
+      if (ha_main?.shadowRoot) _observeNode(ha_main.shadowRoot);
+      if (ha_panel_lovelace) _observeNode(ha_panel_lovelace);
+      if (ha_panel_lovelace?.shadowRoot) _observeNode(ha_panel_lovelace.shadowRoot);
+
+      const huiRoot = tryGetHuiRoot(ha_panel_lovelace);
+      if (huiRoot) _observeNode(huiRoot);
+    } catch (e) {}
+  }
+
+  function updateKioskObserver() {
+    const shouldRun = !!(AH_BCC_GLOBAL.navbar_hidden || AH_BCC_GLOBAL.sidebar_hidden);
+
+    if (!shouldRun) {
+      // Kiosk off : on coupe l'observer pour éviter toute charge inutile.
+      if (AH_BCC_OBSERVER.mo) {
+        try { AH_BCC_OBSERVER.mo.disconnect(); } catch (e) {}
+      }
+      AH_BCC_OBSERVER.installed = false;
+      AH_BCC_OBSERVER.mo = null;
+      AH_BCC_OBSERVER.observed = new Set();
+      stopConvergeLoop();
+      return;
+    }
+
+    if (AH_BCC_OBSERVER.installed) {
+      _attachObserversToHaRoots();
+      return;
+    }
+
+    try {
+      AH_BCC_OBSERVER.mo = new MutationObserver(() => {
+        // Si HA reconstruit toolbar/sidebar, on relance une convergence courte
+        if (AH_BCC_GLOBAL.navbar_hidden || AH_BCC_GLOBAL.sidebar_hidden) {
+          // On observe aussi les nouveaux shadowRoots si besoin
+          _attachObserversToHaRoots();
+          requestConverge();
+        }
+      });
+      AH_BCC_OBSERVER.installed = true;
+      _attachObserversToHaRoots();
+    } catch (e) {
+      // Si MutationObserver indispo, on reste avec la convergence sur navigation
+      AH_BCC_OBSERVER.installed = false;
+      AH_BCC_OBSERVER.mo = null;
+    }
+  }
+
+
+
   // Détecte les changements de navigation SPA (Home Assistant)
   (function hookLocationChange() {
     if (window.__ah_bcc_location_hooked) return;
@@ -290,33 +529,7 @@
   })();
 
   // Restore kiosk state (persisted) and re-apply on navigation
-  (function restoreKioskFromStorage() {
-    ensureGlobalStyle();
-    const st = loadPersistedKiosk();
-    if (st) {
-      AH_BCC_GLOBAL.navbar_hidden = !!st.navbar_hidden;
-      AH_BCC_GLOBAL.sidebar_hidden = !!st.sidebar_hidden;
-      setGlobalHideNavbar(AH_BCC_GLOBAL.navbar_hidden);
-      setGlobalHideSidebar(AH_BCC_GLOBAL.sidebar_hidden);
-      setTimeout(() => {
-        hideNavbar(AH_BCC_GLOBAL.navbar_hidden);
-        hideSidebar(AH_BCC_GLOBAL.sidebar_hidden);
-      }, 250);
-    }
-
-    window.addEventListener("locationchange", () => {
-      // Re-apply after view switch
-      setTimeout(() => {
-        setGlobalHideNavbar(AH_BCC_GLOBAL.navbar_hidden);
-        setGlobalHideSidebar(AH_BCC_GLOBAL.sidebar_hidden);
-        hideNavbar(AH_BCC_GLOBAL.navbar_hidden);
-        hideSidebar(AH_BCC_GLOBAL.sidebar_hidden);
-      }, 50);
-    });
-  })();
-
-
-  // État global (permet de désactiver le Kiosk même si la carte n'est pas affichée)
+    // État global (permet de désactiver le Kiosk même si la carte n'est pas affichée)
   const AH_BCC_GLOBAL = (window.__ah_bcc_global = window.__ah_bcc_global || {
     navbar_hidden: false,
     sidebar_hidden: false,
@@ -347,6 +560,36 @@
       );
     } catch (e) {}
   }
+
+
+(function restoreKioskFromStorage() {
+  ensureGlobalStyle();
+
+  const st = loadPersistedKiosk();
+  if (st) {
+    AH_BCC_GLOBAL.navbar_hidden = !!st.navbar_hidden;
+    AH_BCC_GLOBAL.sidebar_hidden = !!st.sidebar_hidden;
+
+    // Active/désactive l'observer selon l'état
+    updateKioskObserver();
+
+    // Convergence immédiate (utile au démarrage, surtout iOS/distant)
+    requestConverge();
+  } else {
+    updateKioskObserver();
+  }
+
+  window.addEventListener('locationchange', () => {
+    // Après navigation SPA : si kiosk actif, on converge (DOM reconstruit)
+    updateKioskObserver();
+    if (AH_BCC_GLOBAL.navbar_hidden || AH_BCC_GLOBAL.sidebar_hidden) {
+      requestConverge();
+    }
+  });
+})();
+
+
+
 
 
   function isUnlockedNow() {
@@ -380,6 +623,17 @@
     // Best-effort DOM tweaks (depends on HA version/panel)
     hideNavbar(n);
     hideSidebar(s);
+
+    // Observer uniquement quand kiosk actif
+    updateKioskObserver();
+
+    // Convergence (iOS/distant): s'assure que le DOM finit dans le bon état
+    if (n || s) {
+      requestConverge();
+    } else {
+      // Si on sort du kiosk, on remet aussi au propre
+      stopConvergeLoop();
+    }
   }
 
   async function askPinIfNeeded(pin, actionLabel) {
@@ -423,11 +677,18 @@
       if (!w || !h) return false;
       const z = AH_BCC_EMERGENCY.opts.zone;
       const c = AH_BCC_EMERGENCY.opts.corner;
-      if (c === "haut_gauche") return x <= z && y <= z;
-      if (c === "haut_droit") return x >= (w - z) && y <= z;
-      if (c === "bas_gauche") return x <= z && y >= (h - z);
-      if (c === "bas_droit") return x >= (w - z) && y >= (h - z);
-      return x >= (w - z) && y <= z;
+
+      // Décale la zone hors du bord extrême iOS (gestes système)
+      const topMin = AH_TOP_EDGE_GUARD;
+      const topMax = z + AH_TOP_EDGE_GUARD;
+      const botMax = h - AH_BOTTOM_EDGE_GUARD;
+      const botMin = h - (z + AH_BOTTOM_EDGE_GUARD);
+
+      if (c === "haut_gauche") return x <= z && y >= topMin && y <= topMax;
+      if (c === "haut_droit") return x >= (w - z) && y >= topMin && y <= topMax;
+      if (c === "bas_gauche") return x <= z && y >= botMin && y <= botMax;
+      if (c === "bas_droit") return x >= (w - z) && y >= botMin && y <= botMax;
+      return x >= (w - z) && y >= topMin && y <= topMax;
     };
 
     const onDown = (ev) => {
@@ -467,12 +728,25 @@
     };
 
     AH_BCC_EMERGENCY.handlers = { onDown, onUp };
-    document.addEventListener("pointerdown", onDown, { passive: true });
-    document.addEventListener("pointerup", onUp, { passive: true });
-    document.addEventListener("pointercancel", onUp, { passive: true });
-    document.addEventListener("touchstart", onDown, { passive: true });
-    document.addEventListener("touchend", onUp, { passive: true });
-    document.addEventListener("touchcancel", onUp, { passive: true });
+
+    // Capture=true : plus résilient si des handlers internes HA stopPropagation()
+    const optsDown = { passive: true, capture: true };
+    const optsUp = { passive: true, capture: true };
+
+    document.addEventListener("pointerdown", onDown, optsDown);
+    document.addEventListener("pointerup", onUp, optsUp);
+    document.addEventListener("pointercancel", onUp, optsUp);
+    document.addEventListener("touchstart", onDown, optsDown);
+    document.addEventListener("touchend", onUp, optsUp);
+    document.addEventListener("touchcancel", onUp, optsUp);
+
+    // Fallback: certains WebView iOS sont capricieux sur document vs window
+    window.addEventListener("pointerdown", onDown, optsDown);
+    window.addEventListener("pointerup", onUp, optsUp);
+    window.addEventListener("pointercancel", onUp, optsUp);
+    window.addEventListener("touchstart", onDown, optsDown);
+    window.addEventListener("touchend", onUp, optsUp);
+    window.addEventListener("touchcancel", onUp, optsUp);
 
     AH_BCC_EMERGENCY.installed = true;
   }
@@ -501,11 +775,17 @@
       if (!w || !h) return false;
       const z = AH_BCC_BACK.opts.zone;
       const c = AH_BCC_BACK.opts.corner;
-      if (c === "haut_gauche") return x <= z && y <= z;
-      if (c === "haut_droit") return x >= (w - z) && y <= z;
-      if (c === "bas_gauche") return x <= z && y >= (h - z);
-      if (c === "bas_droit") return x >= (w - z) && y >= (h - z);
-      return x <= z && y <= z;
+      // Décale la zone hors du bord extrême iOS (gestes système)
+      const topMin = AH_TOP_EDGE_GUARD;
+      const topMax = z + AH_TOP_EDGE_GUARD;
+      const botMax = h - AH_BOTTOM_EDGE_GUARD;
+      const botMin = h - (z + AH_BOTTOM_EDGE_GUARD);
+
+      if (c === "haut_gauche") return x <= z && y >= topMin && y <= topMax;
+      if (c === "haut_droit") return x >= (w - z) && y >= topMin && y <= topMax;
+      if (c === "bas_gauche") return x <= z && y >= botMin && y <= botMax;
+      if (c === "bas_droit") return x >= (w - z) && y >= botMin && y <= botMax;
+      return x <= z && y >= topMin && y <= topMax;
     };
 
     const onDown = (ev) => {
@@ -534,12 +814,25 @@
     };
 
     AH_BCC_BACK.handlers = { onDown, onUp };
-    document.addEventListener("pointerdown", onDown, { passive: true });
-    document.addEventListener("pointerup", onUp, { passive: true });
-    document.addEventListener("pointercancel", onUp, { passive: true });
-    document.addEventListener("touchstart", onDown, { passive: true });
-    document.addEventListener("touchend", onUp, { passive: true });
-    document.addEventListener("touchcancel", onUp, { passive: true });
+
+    // Capture=true : plus résilient si des handlers internes HA stopPropagation()
+    const optsDown = { passive: true, capture: true };
+    const optsUp = { passive: true, capture: true };
+
+    document.addEventListener("pointerdown", onDown, optsDown);
+    document.addEventListener("pointerup", onUp, optsUp);
+    document.addEventListener("pointercancel", onUp, optsUp);
+    document.addEventListener("touchstart", onDown, optsDown);
+    document.addEventListener("touchend", onUp, optsUp);
+    document.addEventListener("touchcancel", onUp, optsUp);
+
+    // Fallback: certains WebView iOS sont capricieux sur document vs window
+    window.addEventListener("pointerdown", onDown, optsDown);
+    window.addEventListener("pointerup", onUp, optsUp);
+    window.addEventListener("pointercancel", onUp, optsUp);
+    window.addEventListener("touchstart", onDown, optsDown);
+    window.addEventListener("touchend", onUp, optsUp);
+    window.addEventListener("touchcancel", onUp, optsUp);
 
     AH_BCC_BACK.installed = true;
   }
