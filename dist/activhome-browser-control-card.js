@@ -1,3 +1,4 @@
+// Activhome Browser Control Card - release v0.1.2 : CORRECTIF INSTALLATION: hacs.json sans BOM (caractère invisible en tête de fichier) ; HACS refusait la mise à jour (« missing the hacs.json file »). Code de la carte inchangé.
  /**
  * Activhome Browser Control Card (FR) — V20260120-02
  * --------------------------------------------------
